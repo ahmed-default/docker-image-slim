@@ -1,0 +1,117 @@
+name: image-size
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Build both images and measure them
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build the naive image from the commit that added the first Dockerfile
+        run: |
+          set -euo pipefail
+          naive_sha="$(git log --diff-filter=A --format=%H -- Dockerfile | tail -n 1)"
+          echo "naive context taken from commit $naive_sha"
+          mkdir -p "$RUNNER_TEMP/naive"
+          git archive "$naive_sha" | tar -x -C "$RUNNER_TEMP/naive"
+          ls -A "$RUNNER_TEMP/naive"
+          docker build --tag notes:naive "$RUNNER_TEMP/naive"
+
+      - name: Build the optimized image on alpine
+        run: docker build -f Dockerfile.optimized --tag notes:optimized-alpine .
+
+      - name: Build the optimized image on debian slim
+        run: |
+          docker build \
+            -f Dockerfile.optimized \
+            --build-arg RUNTIME_IMAGE=node:20-slim \
+            --tag notes:optimized-slim .
+
+      - name: Check that both images start, answer /healthz, and report their user
+        run: |
+          set -euo pipefail
+          for image in notes:naive notes:optimized-alpine; do
+            uid="$(docker run --rm --entrypoint id "$image" -u)"
+            echo "$image runs as uid $uid" | tee -a "$GITHUB_STEP_SUMMARY"
+            docker run -d --name smoke --publish 3000:3000 "$image" >/dev/null
+            for attempt in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:3000/healthz > /tmp/health.json; then
+                break
+              fi
+              sleep 1
+            done
+            cat /tmp/health.json
+            grep -q '"status":"ok"' /tmp/health.json
+            docker rm --force smoke >/dev/null
+          done
+
+      - name: Measure the image sizes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+
+          def size(image):
+              raw = subprocess.check_output(
+                  ["docker", "image", "inspect", "--format", "{{.Size}}", image],
+                  text=True,
+              ).strip()
+              return int(raw)
+
+
+          images = [
+              ("naive: node:20, single stage, npm install, root", "notes:naive"),
+              ("optimized on alpine: node:20-alpine, multi-stage, non-root", "notes:optimized-alpine"),
+              ("optimized on debian slim: node:20-slim, same build", "notes:optimized-slim"),
+          ]
+
+          base = size("notes:naive")
+          rows = ["| image | size (bytes) | size (MB) | vs naive |", "| --- | ---: | ---: | ---: |"]
+          for label, ref in images:
+              value = size(ref)
+              rows.append(f"| {label} | {value} | {value / 1_000_000:.1f} | {100 * value / base:.1f}% |")
+          table = "\n".join(rows)
+          print(table)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("## Image sizes\n\n" + table + "\n\n")
+          PY
+
+      - name: Record docker history for the two images
+        run: |
+          set -euo pipefail
+          {
+            echo "## docker history"
+            for image in notes:naive notes:optimized-alpine; do
+              echo ""
+              echo "### $image"
+              echo '```'
+              docker history --no-trunc --format '{{.Size}}\t{{.CreatedBy}}' "$image"
+              echo '```'
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if the optimized image is not smaller than the naive one
+        run: |
+          set -euo pipefail
+          naive="$(docker image inspect --format '{{.Size}}' notes:naive)"
+          optimized="$(docker image inspect --format '{{.Size}}' notes:optimized-alpine)"
+          echo "naive=$naive optimized=$optimized"
+          test "$optimized" -lt "$naive"
+          budget=$((120 * 1000 * 1000))
+          if [ "$optimized" -ge "$budget" ]; then
+            echo "the optimized image is over the 120 MB budget"
+            exit 1
+          fi
