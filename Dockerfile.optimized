@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+
+# The base image is an argument so the same file can be measured on alpine and
+# on debian slim. Both stages use it, so node_modules is always built against
+# the same libc as the runtime.
+ARG RUNTIME_IMAGE=node:20-alpine
+
+# ---- stage 1: production dependencies only ----
+FROM ${RUNTIME_IMAGE} AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
+ && npm cache clean --force
+
+# ---- stage 2: the runtime image ----
+FROM ${RUNTIME_IMAGE} AS runtime
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY src ./src
+USER node
+EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+CMD ["node", "src/server.js"]
