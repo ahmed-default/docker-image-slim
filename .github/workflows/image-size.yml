@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   measure:
-    name: Build both images and measure them
+    name: Build every image variant and measure them
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -28,8 +28,12 @@ jobs:
           ls -A "$RUNNER_TEMP/naive"
           docker build --tag notes:naive "$RUNNER_TEMP/naive"
 
-      - name: Build the optimized image on alpine
-        run: docker build -f Dockerfile.optimized --tag notes:optimized-alpine .
+      - name: Build the optimized image on the full debian base
+        run: |
+          docker build \
+            -f Dockerfile.optimized \
+            --build-arg RUNTIME_IMAGE=node:20 \
+            --tag notes:optimized-debian .
 
       - name: Build the optimized image on debian slim
         run: |
@@ -38,7 +42,10 @@ jobs:
             --build-arg RUNTIME_IMAGE=node:20-slim \
             --tag notes:optimized-slim .
 
-      - name: Check that both images start, answer /healthz, and report their user
+      - name: Build the optimized image on alpine
+        run: docker build -f Dockerfile.optimized --tag notes:optimized-alpine .
+
+      - name: Check that the images start, answer /healthz, and report their user
         run: |
           set -euo pipefail
           for image in notes:naive notes:optimized-alpine; do
@@ -60,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           : > "$RUNNER_TEMP/sizes.tsv"
-          for image in notes:naive notes:optimized-alpine notes:optimized-slim; do
+          for image in notes:naive notes:optimized-debian notes:optimized-slim notes:optimized-alpine; do
             reported="$(docker image inspect --format '{{.Size}}' "$image")"
             cid="$(docker create "$image")"
             unpacked="$(docker export "$cid" | wc -c)"
@@ -74,9 +81,10 @@ jobs:
           import sys
 
           labels = {
-              "notes:naive": "naive: node:20, single stage, npm install, root",
-              "notes:optimized-alpine": "optimized: node:20-alpine, multi-stage, non-root",
-              "notes:optimized-slim": "optimized: node:20-slim, same build",
+              "notes:naive": "naive: node:20 full, single stage, npm install, root",
+              "notes:optimized-debian": "multi-stage on node:20 full",
+              "notes:optimized-slim": "multi-stage on node:20-slim",
+              "notes:optimized-alpine": "multi-stage on node:20-alpine (final)",
           }
           rows = [line.split("\t") for line in open(sys.argv[1]).read().splitlines() if line.strip()]
           naive_unpacked = next(int(r[2]) for r in rows if r[0] == "notes:naive")
